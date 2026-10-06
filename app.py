@@ -1,47 +1,58 @@
-"""
-AI EMERGENCY INTELLIGENCE
-Humanitarian Information Triage & Classification
-
-ONNX Runtime deployment version.
-The model is loaded from Hugging Face.
-
-Run locally:
-    python app.py
-"""
-
 import os
 import numpy as np
 import gradio as gr
+import onnxruntime as ort
 
 from transformers import AutoTokenizer
-from optimum.onnxruntime import ORTModelForSequenceClassification
+from huggingface_hub import hf_hub_download
 
 
-# ------------------------------------------------------------------
-# 1. MODEL LOADING
-# ------------------------------------------------------------------
+# ============================================================
+# MODEL
+# ============================================================
 
-MODEL_PATH = "Anushreebritto2/emergency-intelligence-distilbert"
+MODEL_REPO = "Anushreebritto2/emergency-intelligence-distilbert"
 MODEL_SUBFOLDER = "optimized_model"
 
-print("Loading ONNX model from Hugging Face...")
+print("Loading tokenizer...")
 
 tokenizer = AutoTokenizer.from_pretrained(
-    MODEL_PATH,
+    MODEL_REPO,
     subfolder=MODEL_SUBFOLDER
 )
 
-model = ORTModelForSequenceClassification.from_pretrained(
-    MODEL_PATH,
-    subfolder=MODEL_SUBFOLDER
+print("Downloading/loading ONNX model...")
+
+model_path = hf_hub_download(
+    repo_id=MODEL_REPO,
+    filename=f"{MODEL_SUBFOLDER}/model.onnx"
+)
+
+session = ort.InferenceSession(
+    model_path,
+    providers=["CPUExecutionProvider"]
 )
 
 print("ONNX model loaded successfully!")
 
 
-# ------------------------------------------------------------------
-# 2. CATEGORY DESCRIPTIONS
-# ------------------------------------------------------------------
+# ============================================================
+# LABELS
+# ============================================================
+
+LABELS = {
+    0: "caution_and_advice",
+    1: "displaced_people_and_evacuations",
+    2: "infrastructure_and_utility_damage",
+    3: "injured_or_dead_people",
+    4: "missing_or_found_people",
+    5: "not_humanitarian",
+    6: "other_relevant_information",
+    7: "requests_or_urgent_needs",
+    8: "rescue_volunteering_or_donation_effort",
+    9: "sympathy_and_support",
+}
+
 
 CATEGORY_DESCRIPTIONS = {
     "caution_and_advice":
@@ -60,7 +71,7 @@ CATEGORY_DESCRIPTIONS = {
         "Reports of missing persons or people who have been located.",
 
     "not_humanitarian":
-        "Text unrelated to humanitarian or emergency response needs.",
+        "Text unrelated to humanitarian or emergency response.",
 
     "other_relevant_information":
         "Relevant emergency context that doesn't fit other categories.",
@@ -76,9 +87,9 @@ CATEGORY_DESCRIPTIONS = {
 }
 
 
-# ------------------------------------------------------------------
-# 3. EXAMPLE INCIDENTS
-# ------------------------------------------------------------------
+# ============================================================
+# EXAMPLES
+# ============================================================
 
 EXAMPLE_MESSAGES = [
     "Flood waters have entered the ground floor of the community center, several families are trapped on the roof and need immediate rescue.",
@@ -91,42 +102,52 @@ EXAMPLE_MESSAGES = [
 ]
 
 
-# ------------------------------------------------------------------
-# 4. SOFTMAX
-# ------------------------------------------------------------------
+# ============================================================
+# SOFTMAX
+# ============================================================
 
 def softmax(logits):
+
     logits = np.asarray(logits, dtype=np.float32)
+
     logits = logits - np.max(logits)
-    probabilities = np.exp(logits)
-    return probabilities / np.sum(probabilities)
+
+    exp_values = np.exp(logits)
+
+    return exp_values / np.sum(exp_values)
 
 
-# ------------------------------------------------------------------
-# 5. INFERENCE
-# ------------------------------------------------------------------
+# ============================================================
+# INFERENCE
+# ============================================================
 
-def classify_incident(text: str):
+def classify_incident(text):
 
     if not text or not text.strip():
 
-        empty_msg = (
-            "⚠ No input provided. Enter an incident report to analyze."
-        )
-
         return (
-            empty_msg,
-            "—",
-            "—",
-            "Awaiting input before classification can run.",
-            "Awaiting input before top-3 predictions can run.",
-            "—",
-            "—",
-            "AWAITING INPUT",
+            "STATUS: AWAITING INPUT",
+            '<span class="result-value">—</span>',
+            '<span class="result-sub">Confidence: —</span>',
+            "Enter an incident report to begin classification.",
+            "Awaiting analysis.",
+            [
+                ["Classification", "—"],
+                ["Confidence", "—"],
+                ["Analysis Status", "AWAITING INPUT"],
+                [
+                    "Model Used",
+                    "DistilBERT (fine-tuned, HumAID event-type)"
+                ],
+            ],
         )
 
-    # Tokenize input
-    inputs = tokenizer(
+
+    # --------------------------------------------------------
+    # TOKENIZATION
+    # --------------------------------------------------------
+
+    encoded = tokenizer(
         text,
         return_tensors="np",
         truncation=True,
@@ -134,69 +155,144 @@ def classify_incident(text: str):
         max_length=128,
     )
 
-    # ONNX Runtime inference
-    outputs = model(**inputs)
 
-    logits = outputs.logits
+    # --------------------------------------------------------
+    # ONNX INPUTS
+    # --------------------------------------------------------
 
-    # Convert logits to probabilities
-    probs = softmax(logits[0])
+    input_names = {
+        input_node.name
+        for input_node in session.get_inputs()
+    }
 
-    # Model label mapping
-    id2label = model.config.id2label
+    ort_inputs = {
+        key: value
+        for key, value in encoded.items()
+        if key in input_names
+    }
 
-    # Rank predictions
-    ranked = sorted(
-        (
-            (
-                id2label[i],
-                float(probs[i])
-            )
-            for i in range(len(probs))
-        ),
-        key=lambda x: x[1],
-        reverse=True,
+
+    # --------------------------------------------------------
+    # MODEL INFERENCE
+    # --------------------------------------------------------
+
+    outputs = session.run(
+        None,
+        ort_inputs
     )
 
-    # Top prediction
-    top_label, top_conf = ranked[0]
+    logits = outputs[0][0]
 
-    # Top 3
-    top3 = ranked[:3]
 
-    readable_label = top_label.replace("_", " ").title()
+    # --------------------------------------------------------
+    # PROBABILITIES
+    # --------------------------------------------------------
+
+    probabilities = softmax(logits)
+
+
+    # --------------------------------------------------------
+    # RANK PREDICTIONS
+    # --------------------------------------------------------
+
+    ranked_ids = np.argsort(
+        probabilities
+    )[::-1]
+
+
+    top_id = int(ranked_ids[0])
+
+    top_label = LABELS[top_id]
+
+    top_confidence = float(
+        probabilities[top_id]
+    )
+
+
+    readable_label = (
+        top_label
+        .replace("_", " ")
+        .title()
+    )
+
+
+    # --------------------------------------------------------
+    # TOP 3
+    # --------------------------------------------------------
+
+    top3_lines = []
+
+    for rank, class_id in enumerate(
+        ranked_ids[:3],
+        start=1
+    ):
+
+        class_id = int(class_id)
+
+        label = (
+            LABELS[class_id]
+            .replace("_", " ")
+            .title()
+        )
+
+        confidence = (
+            probabilities[class_id] * 100
+        )
+
+        top3_lines.append(
+            f"**{rank}. {label}** — {confidence:.1f}%"
+        )
+
+
+    top3_text = "\n\n".join(
+        top3_lines
+    )
+
+
+    # --------------------------------------------------------
+    # INTERPRETATION
+    # --------------------------------------------------------
 
     interpretation = (
         f"The input most closely matches the pattern of "
         f"'{readable_label}' reports, with the model "
-        f"{top_conf * 100:.1f}% confident in this classification "
-        f"based on learned language patterns from the HumAID training data."
+        f"{top_confidence * 100:.1f}% confident in this "
+        f"classification based on learned language patterns "
+        f"from the HumAID training data."
     )
 
-    top3_lines = [
-        f"**{i}. {lbl.replace('_', ' ').title()}** — {prob * 100:.1f}%"
-        for i, (lbl, prob) in enumerate(top3, start=1)
+
+    # --------------------------------------------------------
+    # SUMMARY
+    # --------------------------------------------------------
+
+    summary = [
+        ["Classification", readable_label],
+        [
+            "Confidence",
+            f"{top_confidence * 100:.1f}%"
+        ],
+        ["Analysis Status", "COMPLETE"],
+        [
+            "Model Used",
+            "DistilBERT (fine-tuned, HumAID event-type)"
+        ],
     ]
 
-    top3_text = "\n\n".join(top3_lines)
-
-    status_msg = "✅ ANALYSIS COMPLETE"
 
     return (
-        status_msg,
-        readable_label,
-        f"{top_conf * 100:.1f}%",
+        "STATUS: ANALYSIS COMPLETE",
+        f'<span class="result-value">{readable_label}</span>',
+        f'<span class="result-sub">Confidence: {top_confidence * 100:.1f}%</span>',
         interpretation,
         top3_text,
-        readable_label,
-        f"{top_conf * 100:.1f}%",
-        "COMPLETE",
+        summary,
     )
 
 
-# ------------------------------------------------------------------
-# 6. CUSTOM CSS
-# ------------------------------------------------------------------
+# ============================================================
+# CSS
+# ============================================================
 
 CUSTOM_CSS = """
 :root {
@@ -336,31 +432,41 @@ CUSTOM_CSS = """
 """
 
 
-# ------------------------------------------------------------------
-# 7. UI
-# ------------------------------------------------------------------
+# ============================================================
+# UI
+# ============================================================
 
 with gr.Blocks(
     css=CUSTOM_CSS,
     title="AI Emergency Intelligence"
 ) as demo:
 
-    # Header
+    # --------------------------------------------------------
+    # HEADER
+    # --------------------------------------------------------
+
     with gr.Row(elem_id="header-row"):
 
         with gr.Column(scale=4):
 
             gr.Markdown(
-                '<p id="system-title">AI EMERGENCY INTELLIGENCE</p>'
+                '<p id="system-title">'
+                'AI EMERGENCY INTELLIGENCE'
+                '</p>'
                 '<p id="system-subtitle">'
                 'Humanitarian Information Triage &amp; Classification'
                 '</p>'
             )
 
-        with gr.Column(scale=1, min_width=160):
+        with gr.Column(
+            scale=1,
+            min_width=160
+        ):
 
             gr.Markdown(
-                '<div id="status-chip">● MODEL ONLINE</div>'
+                '<div id="status-chip">'
+                '● MODEL ONLINE'
+                '</div>'
             )
 
             gr.Markdown(
@@ -370,31 +476,37 @@ with gr.Blocks(
             )
 
 
-    # Input
-    with gr.Group(elem_classes="op-panel"):
+    # --------------------------------------------------------
+    # INPUT
+    # --------------------------------------------------------
+
+    with gr.Group(
+        elem_classes="op-panel"
+    ):
 
         gr.Markdown(
-            '<div class="panel-label">INCIDENT REPORT INPUT</div>'
+            '<div class="panel-label">'
+            'INCIDENT REPORT INPUT'
+            '</div>'
         )
 
         incident_text = gr.Textbox(
             elem_id="incident-input",
             label=None,
             placeholder=(
-                "Paste or type an incident report, social media message, "
-                "or field report to classify..."
+                "Paste or type an incident report, "
+                "social media message, or field report "
+                "to classify..."
             ),
             lines=6,
             show_label=False,
         )
 
-        with gr.Row():
-
-            gr.Examples(
-                examples=EXAMPLE_MESSAGES,
-                inputs=incident_text,
-                label="Example incident messages"
-            )
+        gr.Examples(
+            examples=EXAMPLE_MESSAGES,
+            inputs=incident_text,
+            label="Example incident messages"
+        )
 
         analyze_btn = gr.Button(
             "▶ ANALYZE INCIDENT",
@@ -402,18 +514,28 @@ with gr.Blocks(
             size="lg"
         )
 
-    status_line = gr.Markdown("STATUS: STANDING BY")
+
+    status_line = gr.Markdown(
+        "STATUS: STANDING BY"
+    )
 
 
-    # Results
+    # --------------------------------------------------------
+    # RESULTS
+    # --------------------------------------------------------
+
     with gr.Row():
 
         with gr.Column(scale=1):
 
-            with gr.Group(elem_classes="op-panel"):
+            with gr.Group(
+                elem_classes="op-panel"
+            ):
 
                 gr.Markdown(
-                    '<div class="panel-label">ANALYSIS RESULT</div>'
+                    '<div class="panel-label">'
+                    'ANALYSIS RESULT'
+                    '</div>'
                 )
 
                 pred_label = gr.Markdown(
@@ -421,7 +543,9 @@ with gr.Blocks(
                 )
 
                 pred_conf = gr.Markdown(
-                    '<span class="result-sub">Confidence: —</span>'
+                    '<span class="result-sub">'
+                    'Confidence: —'
+                    '</span>'
                 )
 
                 interpretation = gr.Markdown(
@@ -431,22 +555,33 @@ with gr.Blocks(
 
         with gr.Column(scale=1):
 
-            with gr.Group(elem_classes="op-panel"):
+            with gr.Group(
+                elem_classes="op-panel"
+            ):
 
                 gr.Markdown(
-                    '<div class="panel-label">TOP 3 PREDICTIONS</div>'
+                    '<div class="panel-label">'
+                    'TOP 3 PREDICTIONS'
+                    '</div>'
                 )
 
-                top3_chart = gr.Markdown(
+                top3_output = gr.Markdown(
                     "Run an analysis to see ranked predictions here."
                 )
 
 
-    # Intelligence summary
-    with gr.Group(elem_classes="op-panel"):
+    # --------------------------------------------------------
+    # SUMMARY
+    # --------------------------------------------------------
+
+    with gr.Group(
+        elem_classes="op-panel"
+    ):
 
         gr.Markdown(
-            '<div class="panel-label">INTELLIGENCE SUMMARY</div>'
+            '<div class="panel-label">'
+            'INTELLIGENCE SUMMARY'
+            '</div>'
         )
 
         summary_table = gr.Dataframe(
@@ -465,8 +600,13 @@ with gr.Blocks(
         )
 
 
-    # Category reference
-    with gr.Group(elem_classes="op-panel"):
+    # --------------------------------------------------------
+    # CATEGORY REFERENCE
+    # --------------------------------------------------------
+
+    with gr.Group(
+        elem_classes="op-panel"
+    ):
 
         gr.Markdown(
             '<div class="panel-label">'
@@ -474,20 +614,26 @@ with gr.Blocks(
             '</div>'
         )
 
-        cat_md = "\n".join(
+        category_html = "\n".join(
             f'<div class="cat-item">'
             f'<span class="cat-name">'
             f'{name.replace("_", " ").title()}'
             f'</span><br>'
-            f'<span class="cat-desc">{desc}</span>'
+            f'<span class="cat-desc">'
+            f'{description}'
+            f'</span>'
             f'</div>'
-            for name, desc in CATEGORY_DESCRIPTIONS.items()
+            for name, description
+            in CATEGORY_DESCRIPTIONS.items()
         )
 
-        gr.Markdown(cat_md)
+        gr.Markdown(category_html)
 
 
-    # Footer
+    # --------------------------------------------------------
+    # FOOTER
+    # --------------------------------------------------------
+
     gr.Markdown(
         '<div id="footer-note">'
         'AI-assisted humanitarian information classification '
@@ -496,61 +642,36 @@ with gr.Blocks(
     )
 
 
-    # Event handler
-    def run_analysis(text):
-
-        (
-            status_msg,
-            label,
-            conf,
-            interp,
-            chart_update,
-            summary_label,
-            summary_conf,
-            summary_status,
-        ) = classify_incident(text)
-
-        new_table = [
-            ["Classification", summary_label],
-            ["Confidence", summary_conf],
-            ["Analysis Status", summary_status],
-            [
-                "Model Used",
-                "DistilBERT (fine-tuned, HumAID event-type)"
-            ],
-        ]
-
-        return (
-            f"STATUS: {status_msg}",
-            f'<span class="result-value">{label}</span>',
-            f'<span class="result-sub">Confidence: {conf}</span>',
-            interp,
-            chart_update,
-            new_table,
-        )
-
+    # --------------------------------------------------------
+    # BUTTON ACTION
+    # --------------------------------------------------------
 
     analyze_btn.click(
-        fn=run_analysis,
+        fn=classify_incident,
         inputs=incident_text,
         outputs=[
             status_line,
             pred_label,
             pred_conf,
             interpretation,
-            top3_chart,
+            top3_output,
             summary_table,
         ],
     )
 
 
-# ------------------------------------------------------------------
-# 8. LAUNCH
-# ------------------------------------------------------------------
+# ============================================================
+# LAUNCH
+# ============================================================
 
 if __name__ == "__main__":
 
-    port = int(os.environ.get("PORT", 7860))
+    port = int(
+        os.environ.get(
+            "PORT",
+            7860
+        )
+    )
 
     demo.launch(
         server_name="0.0.0.0",
